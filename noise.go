@@ -124,7 +124,20 @@ func OpenNoiseStream(session *yamux.Session) (net.Conn, error) {
 // on the returned channel. The channel is closed only after all in-flight
 // classifiers finish, preventing send-on-closed-channel panics.
 func ServeNoiseStreams(session *yamux.Session, act *Activity) (<-chan net.Conn, error) {
+	business, _, err := ServeNoiseStreamsWithReady(session, act)
+	return business, err
+}
+
+// ServeNoiseStreamsWithReady behaves like ServeNoiseStreams and additionally
+// returns a channel that is closed once the first valid peer noise stream tag
+// is observed. The server uses this to avoid activating a session (or evicting
+// an existing one) on arbitrary non-yamux TLS probes.
+func ServeNoiseStreamsWithReady(session *yamux.Session, act *Activity) (<-chan net.Conn, <-chan struct{}, error) {
 	business := make(chan net.Conn, 16)
+	noiseReady := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() { readyOnce.Do(func() { close(noiseReady) }) }
+
 	done := session.CloseChan()
 	go func() {
 		var wg sync.WaitGroup
@@ -140,14 +153,14 @@ func ServeNoiseStreams(session *yamux.Session, act *Activity) (<-chan net.Conn, 
 			wg.Add(1)
 			go func(s net.Conn) {
 				defer wg.Done()
-				classifyStream(s, business, act, done)
+				classifyStream(s, business, act, done, markReady)
 			}(stream)
 		}
 	}()
-	return business, nil
+	return business, noiseReady, nil
 }
 
-func classifyStream(stream net.Conn, business chan<- net.Conn, act *Activity, done <-chan struct{}) {
+func classifyStream(stream net.Conn, business chan<- net.Conn, act *Activity, done <-chan struct{}, onNoise func()) {
 	var tag [1]byte
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := io.ReadFull(stream, tag[:]); err != nil {
@@ -159,6 +172,9 @@ func classifyStream(stream net.Conn, business chan<- net.Conn, act *Activity, do
 
 	switch tag[0] {
 	case streamTypeNoise:
+		if onNoise != nil {
+			onNoise()
+		}
 		// Noise stream: drain forever in its own goroutine, updating receive
 		// liveness on every incoming chunk.
 		go func() {

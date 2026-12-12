@@ -28,7 +28,9 @@ func main() {
 	flag.Parse()
 
 	svc := NewRelayService(*localServer, *relayServer, *certFile, *keyFile, *certDomain)
-	svc.Start()
+	if err := svc.Start(); err != nil {
+		logrus.Fatal(err)
+	}
 }
 
 type managedSession struct {
@@ -93,11 +95,35 @@ func (s *RelayService) getActiveSession() *managedSession {
 	return cur
 }
 
-// Start listening for local and relay connections.
-func (s *RelayService) Start() {
+// Start initializes the TLS certificate and both listeners synchronously so
+// configuration or bind failures fail fast instead of leaving a half-running
+// process, then serves relay and local connections.
+func (s *RelayService) Start() error {
+	cer, err := s.loadCertificate()
+	if err != nil {
+		logrus.Errorf(relay.Str_ERR_LOAD_CERT.Get(), err)
+		return err
+	}
+
+	relayLn, err := net.Listen("tcp4", s.RelayServer)
+	if err != nil {
+		logrus.Errorf(relay.Str_ERR_BIND.Get()+"\n", err)
+		return err
+	}
+
+	localLn, err := net.Listen("tcp4", s.LocalServer)
+	if err != nil {
+		relayLn.Close()
+		logrus.Errorf(relay.Str_ERR_BIND.Get()+"\n", err)
+		return err
+	}
+
 	logrus.WithFields(logrus.Fields{"socks5server": s.LocalServer, "listen": s.RelayServer}).Println(relay.Str_SRV_STARTED.Get())
-	go s.startRelayHandler()
-	s.startLocalHandler()
+
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cer}}
+	go s.serveRelay(relayLn, tlsConfig)
+	s.serveLocal(localLn)
+	return nil
 }
 
 // loadCertificate loads a custom keypair when provided, or generates a fresh
@@ -141,22 +167,10 @@ func randomCommonName() string {
 	return fmt.Sprintf("%s-%d.%s", names[relay.RandIntn(len(names))], relay.RandIntn(65536), tlds[relay.RandIntn(len(tlds))])
 }
 
-// Listen for relay connections. Each accepted connection performs its TLS
-// handshake asynchronously with a bounded deadline so a stalled peer cannot
-// block the accept loop.
-func (s *RelayService) startRelayHandler() {
-	cer, err := s.loadCertificate()
-	if err != nil {
-		logrus.Errorf(relay.Str_ERR_LOAD_CERT.Get(), err)
-		return
-	}
-
-	config := &tls.Config{Certificates: []tls.Certificate{cer}}
-	listener, err := net.Listen("tcp4", s.RelayServer)
-	if err != nil {
-		logrus.Errorf(relay.Str_ERR_BIND.Get()+"\n", err)
-		return
-	}
+// serveRelay accepts incoming relay connections. Each connection performs its
+// TLS handshake asynchronously with a bounded deadline so a stalled peer
+// cannot block the accept loop.
+func (s *RelayService) serveRelay(listener net.Listener, config *tls.Config) {
 	defer listener.Close()
 
 	for {
@@ -191,13 +205,8 @@ func (s *RelayService) handleIncomingRelay(rawConn net.Conn, config *tls.Config)
 	s.setActiveSession(session, act)
 }
 
-// Listen for local connections.
-func (s *RelayService) startLocalHandler() {
-	listener, err := net.Listen("tcp4", s.LocalServer)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
+// serveLocal accepts incoming local proxy connections.
+func (s *RelayService) serveLocal(listener net.Listener) {
 	defer listener.Close()
 
 	for {
@@ -236,6 +245,10 @@ func (s *RelayService) handleLocalConnection(conn net.Conn) {
 }
 
 // Handle new client connections.
+// The server stays silent until the peer opens a valid yamux noise stream
+// within handshakeTimeout: this prevents arbitrary HTTPS probes from being
+// accepted as active sessions (and evicting a real client) and avoids a fixed
+// server-first downlink frame immediately after the TLS handshake.
 func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, error) {
 	logrus.WithFields(logrus.Fields{"remoteaddr": conn.RemoteAddr().String()}).Info(relay.Str_SRV_NEW_CONN.Get() + "\n")
 
@@ -247,7 +260,7 @@ func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, erro
 
 	// Serve incoming streams: drain noise streams, close any unexpected
 	// peer-initiated business streams.
-	business, err := relay.ServeNoiseStreams(session, act)
+	business, noiseReady, err := relay.ServeNoiseStreamsWithReady(session, act)
 	if err != nil {
 		session.Close()
 		return nil, act, err
@@ -260,8 +273,19 @@ func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, erro
 	}()
 
 	done := session.CloseChan()
+	readyTimer := time.NewTimer(handshakeTimeout)
+	select {
+	case <-noiseReady:
+		readyTimer.Stop()
+	case <-done:
+		readyTimer.Stop()
+		return nil, act, errors.New("session closed before client noise stream")
+	case <-readyTimer.C:
+		session.Close()
+		return nil, act, errors.New("timed out waiting for client noise stream")
+	}
 
-	// Server-side noise pump with randomized, traffic-suppressed intervals.
+	// Peer verified as a yamux relay client: open server-side noise pump.
 	noiseStream, err := relay.OpenNoiseStream(session)
 	if err != nil {
 		session.Close()

@@ -258,3 +258,138 @@ func TestEndToEndSOCKS5StalledClientIsolationAndReconnect(t *testing.T) {
 
 	socks5Echo(t, localLn.Addr().String(), targetAddr, []byte("after-reconnect-ok"))
 }
+
+func TestStartFailsFastOnInvalidCertOrPort(t *testing.T) {
+	// 1. Missing -key must return an error immediately instead of hanging.
+	svc := NewRelayService("127.0.0.1:0", "127.0.0.1:0", "only-cert.pem", "", "")
+	done := make(chan error, 1)
+	go func() { done <- svc.Start() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected Start() error when -key is missing")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start() blocked instead of failing fast on invalid cert flags")
+	}
+
+	// 2. Occupied relay port must fail fast and not leave local port open.
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer occupied.Close()
+
+	svc2 := NewRelayService("127.0.0.1:0", occupied.Addr().String(), "", "", "test.local")
+	done2 := make(chan error, 1)
+	go func() { done2 <- svc2.Start() }()
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatal("expected Start() error on occupied relay port")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start() blocked instead of failing fast on occupied relay port")
+	}
+}
+
+func TestHTTPSProbeDoesNotEvictActiveSessionAndServerStaysSilentFirst(t *testing.T) {
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	targetAddr := echoLn.Addr().(*net.TCPAddr)
+
+	svc := NewRelayService("", "", "", "", "probe-test.local")
+	cert, err := svc.loadCertificate()
+	if err != nil {
+		t.Fatalf("loadCertificate: %v", err)
+	}
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+
+	relayLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	defer relayLn.Close()
+	go svc.serveRelay(relayLn, tlsCfg)
+
+	localLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("local listen: %v", err)
+	}
+	defer localLn.Close()
+	go svc.serveLocal(localLn)
+
+	// 1. Establish legitimate client session #1.
+	sess1, _ := startTestClient(t, relayLn.Addr().String())
+	defer sess1.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for svc.getActiveSession() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if svc.getActiveSession() == nil {
+		t.Fatal("legitimate client did not become active")
+	}
+
+	// 2. Probe A: HTTPS GET scanner (like curl -k) completes TLS handshake and sends HTTP.
+	probeRaw, err := net.DialTimeout("tcp", relayLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial probe A: %v", err)
+	}
+	probeTLS := tls.Client(probeRaw, &tls.Config{InsecureSkipVerify: true})
+	if err := probeTLS.Handshake(); err != nil {
+		probeRaw.Close()
+		t.Fatalf("probe A handshake: %v", err)
+	}
+	// Verify server stays silent before client sends any yamux frame (no fixed downlink-first frame).
+	_ = probeTLS.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var early [1]byte
+	if n, err := probeTLS.Read(early[:]); n > 0 || err == nil {
+		probeTLS.Close()
+		t.Fatalf("server sent %d unsolicited bytes immediately after TLS handshake", n)
+	}
+	// Now send HTTP request like an HTTPS scanner.
+	_ = probeTLS.SetDeadline(time.Now().Add(1 * time.Second))
+	_, _ = io.WriteString(probeTLS, "GET / HTTP/1.1\r\nHost: probe-test.local\r\n\r\n")
+	// Server's yamux must reject HTTP and close the probe connection.
+	_, err = probeTLS.Read(early[:])
+	probeTLS.Close()
+	if err == nil {
+		t.Fatal("expected server to reject HTTP probe")
+	}
+
+	// 3. Probe B: Silent TLS connection that completes handshake and sends nothing.
+	silentRaw, err := net.DialTimeout("tcp", relayLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial probe B: %v", err)
+	}
+	silentTLS := tls.Client(silentRaw, &tls.Config{InsecureSkipVerify: true})
+	if err := silentTLS.Handshake(); err != nil {
+		silentRaw.Close()
+		t.Fatalf("probe B handshake: %v", err)
+	}
+	defer silentTLS.Close()
+
+	time.Sleep(100 * time.Millisecond)
+
+	// 4. Legitimate session #1 MUST still be alive and serving SOCKS5 traffic!
+	if sess1.IsClosed() {
+		t.Fatal("active legitimate session was evicted by HTTPS/silent TLS probe")
+	}
+	socks5Echo(t, localLn.Addr().String(), targetAddr, []byte("still-alive-after-probes"))
+}
