@@ -1,7 +1,6 @@
 package main
 
 import (
-
 	"bufio"
 	"crypto/sha256"
 	"crypto/x509"
@@ -14,11 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
-	relay "github.com/vertexnet/relaykit"
 	utls "github.com/refraction-networking/utls"
+	relay "github.com/vertexnet/relaykit"
 
 	"github.com/armon/go-socks5"
 	"github.com/hashicorp/yamux"
@@ -26,9 +26,11 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+const dialTimeout = 15 * time.Second
+
 // activeProfile is chosen once at process start (-profile, default chrome)
-// and never changes across reconnects, so the TLS fingerprint, the
-// User-Agent and the decoy SNI always stay mutually consistent.
+// and never changes across reconnects, so the TLS client hello, the
+// User-Agent and the SNI stay mutually consistent.
 var activeProfile relay.ClientProfile
 
 type ProxyAuth struct {
@@ -61,35 +63,55 @@ func DialTcpByProxy(proxyStr string, addr string) (c net.Conn, err error) {
 	}
 }
 
-func DialTcpByHttpProxy(proxyHost string, dstAddr string, auth *ProxyAuth) (c net.Conn, err error) {
-	if c, err = net.Dial("tcp", proxyHost); err != nil {
-		return
+func DialTcpByHttpProxy(proxyHost string, dstAddr string, auth *ProxyAuth) (net.Conn, error) {
+	c, err := net.DialTimeout("tcp", proxyHost, dialTimeout)
+	if err != nil {
+		return nil, err
 	}
+
+	_ = c.SetDeadline(time.Now().Add(dialTimeout))
 
 	req, err := http.NewRequest("CONNECT", "http://"+dstAddr, nil)
 	if err != nil {
-		return
+		c.Close()
+		return nil, err
 	}
 	if auth.Enable {
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth.Username+":"+auth.Passwd)))
 	}
-	// User-Agent always matches the emulated TLS fingerprint (same profile).
 	req.Header.Set("User-Agent", activeProfile.UA())
-	req.Write(c)
+	if err := req.Write(c); err != nil {
+		c.Close()
+		return nil, err
+	}
 
-	resp, err := http.ReadResponse(bufio.NewReader(c), req)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, req)
 	if err != nil {
+		c.Close()
 		return nil, err
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		err = fmt.Errorf("%s", fmt.Sprintf(relay.Str_ERR_HTTP_STATUS.Get(), resp.StatusCode))
-		return
+	if resp.StatusCode != http.StatusOK {
+		c.Close()
+		return nil, fmt.Errorf("%s", fmt.Sprintf(relay.Str_ERR_HTTP_STATUS.Get(), resp.StatusCode))
 	}
-	return
+
+	_ = c.SetDeadline(time.Time{})
+
+	// Preserve any extra bytes already buffered by bufio.Reader.
+	if n := br.Buffered(); n > 0 {
+		peeked, err := br.Peek(n)
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		return relay.NewPrefixConn(c, peeked), nil
+	}
+	return c, nil
 }
 
-func DialTcpBySocks5Proxy(proxyHost string, dstAddr string, auth *ProxyAuth) (c net.Conn, err error) {
+func DialTcpBySocks5Proxy(proxyHost string, dstAddr string, auth *ProxyAuth) (net.Conn, error) {
 	var s5Auth *proxy.Auth
 	if auth.Enable {
 		s5Auth = &proxy.Auth{
@@ -98,15 +120,13 @@ func DialTcpBySocks5Proxy(proxyHost string, dstAddr string, auth *ProxyAuth) (c 
 		}
 	}
 
-	dialer, err := proxy.SOCKS5("tcp", proxyHost, s5Auth, nil)
+	forward := &net.Dialer{Timeout: dialTimeout}
+	dialer, err := proxy.SOCKS5("tcp", proxyHost, s5Auth, forward)
 	if err != nil {
 		return nil, err
 	}
 
-	if c, err = dialer.Dial("tcp", dstAddr); err != nil {
-		return
-	}
-	return
+	return dialer.Dial("tcp", dstAddr)
 }
 
 func main() {
@@ -116,6 +136,11 @@ func main() {
 	fingerprint := flag.String("fingerprint", "", relay.Str_FP_HELP.Get())
 	profileName := flag.String("profile", relay.DefaultClientProfileName, relay.Str_PROFILE_HELP.Get())
 	flag.Parse()
+
+	if strings.TrimSpace(*relayServer) == "" {
+		flag.Usage()
+		os.Exit(1)
+	}
 
 	activeProfile = relay.GetClientProfile(*profileName)
 	if activeProfile.Name != *profileName {
@@ -135,19 +160,15 @@ func main() {
 	}
 }
 
-// dialTLS establishes the emulated-browser TLS connection (uTLS) to the
-// relay server, validating the pinned certificate fingerprint (TOFU).
-// The record shaper is applied only AFTER the handshake so the emulated
-// ClientHello bytes are left untouched.
-func dialTLS(relayServer, proxyStr, fingerprint string) (net.Conn, error) {
+// buildTLSConfig constructs the uTLS config for dialTLS.
+// Self-signed server certificates are expected, so chain verification is
+// skipped; when fingerprint is provided, strict SHA-256 certificate pinning
+// (TOFU) is enforced in VerifyPeerCertificate.
+func buildTLSConfig(relayServer, fingerprint string) *utls.Config {
 	tlsConfig := &utls.Config{
-		// Chain validation is skipped, but the peer certificate is pinned
-		// below via VerifyPeerCertificate when a fingerprint is provided.
-		InsecureSkipVerify: fingerprint != "",
-		// Single ALPN value: announcing h2 without speaking real HTTP/2
-		// is an observable inconsistency; http/1.1 keeps behaviour honest.
-		NextProtos: []string{"http/1.1"},
-		ServerName: activeProfile.HostnameForSNI(relayServer),
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"http/1.1"},
+		ServerName:         activeProfile.HostnameForSNI(relayServer),
 	}
 	if fingerprint != "" {
 		want := strings.ToLower(strings.ReplaceAll(fingerprint, ":", ""))
@@ -163,14 +184,21 @@ func dialTLS(relayServer, proxyStr, fingerprint string) (net.Conn, error) {
 			return nil
 		}
 	} else {
-		// No pin provided: warn loudly, keep legacy behaviour.
 		logrus.Warning(relay.Str_LOG_NO_FINGERPRINT.Get())
 	}
+	return tlsConfig
+}
+
+// dialTLS establishes the uTLS connection to the relay server, validating the
+// pinned certificate fingerprint (TOFU) when configured. The record shaper is
+// applied only AFTER the handshake succeeds.
+func dialTLS(relayServer, proxyStr, fingerprint string) (net.Conn, error) {
+	tlsConfig := buildTLSConfig(relayServer, fingerprint)
 
 	var rawConn net.Conn
 	var err error
 	if proxyStr == "" {
-		rawConn, err = net.Dial("tcp", relayServer)
+		rawConn, err = net.DialTimeout("tcp", relayServer, dialTimeout)
 	} else {
 		logrus.Infoln(relay.Str_LOG_USING_PROXY.Get())
 		rawConn, err = DialTcpByProxy(proxyStr, relayServer)
@@ -179,20 +207,22 @@ func dialTLS(relayServer, proxyStr, fingerprint string) (net.Conn, error) {
 		return nil, err
 	}
 
-	// Emulated-browser handshake (uTLS) on the raw connection.
-	tlsConn := utls.UClient(rawConn, tlsConfig, activeProfile.HelloID)
+	tlsConn, err := relay.NewUClient(rawConn, tlsConfig, activeProfile.HelloID)
+	if err != nil {
+		rawConn.Close()
+		return nil, err
+	}
+	_ = tlsConn.SetDeadline(time.Now().Add(dialTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		tlsConn.Close()
 		return nil, err
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
 
-	// Handshake done: wrap with the record shaper to randomize the
-	// application-data record lengths seen on the wire.
 	return relay.NewRecordShaper(tlsConn), nil
 }
 
 func StartSession(relayServer string, targetServer string, proxyStr string, fingerprint string) error {
-	var socks *socks5.Server
 	logrus.Infoln(relay.Str_LOG_CONNECTING.Get())
 
 	conn, err := dialTLS(relayServer, proxyStr, fingerprint)
@@ -200,35 +230,40 @@ func StartSession(relayServer string, targetServer string, proxyStr string, fing
 		return err
 	}
 
-	socks, err = startSocksProxy()
-	if err != nil {
-		logrus.Error(relay.Str_ERR_SOCKS_START.Get())
-		return err
+	var socks *socks5.Server
+	if targetServer == "" {
+		socks, err = startSocksProxy()
+		if err != nil {
+			conn.Close()
+			logrus.Error(relay.Str_ERR_SOCKS_START.Get())
+			return err
+		}
 	}
 
 	act := relay.NewActivity()
 	session, err := yamux.Client(conn, relay.YamuxConfig())
 	if err != nil {
+		conn.Close()
 		return err
 	}
+	defer session.Close()
 
-	// Randomized delay before the first frame so the post-handshake
-	// first-packet timing is not a fixed template.
+	// Randomized delay before the first frame.
 	time.Sleep(relay.RandDuration(200*time.Millisecond, 2*time.Second))
+
+	done := session.CloseChan()
 
 	// Open the noise/heartbeat stream and start pumping randomized noise.
 	noiseStream, err := relay.OpenNoiseStream(session)
 	if err != nil {
-		session.Close()
 		return err
 	}
-	go relay.PumpNoise(noiseStream, act)
-	go relay.RunWatchdog(session, act)
+	go relay.PumpNoise(noiseStream, act, done)
+	go relay.RunWatchdog(session, act, done)
 
 	// Accept business streams, draining noise streams transparently.
 	business, err := relay.ServeNoiseStreams(session, act)
 	if err != nil {
-		session.Close()
 		return err
 	}
 
@@ -236,23 +271,22 @@ func StartSession(relayServer string, targetServer string, proxyStr string, fing
 
 	for stream := range business {
 		logrus.WithFields(logrus.Fields{"active_sessions": session.NumStreams()}).Println(relay.Str_LOG_ACCEPTED.Get())
-		// When no targetServer are specified, starts a socks5 proxy
+		tracked := relay.WrapActivityConn(stream, act)
 		if targetServer == "" {
-			go socks.ServeConn(stream)
+			go socks.ServeConn(tracked)
 		} else {
 			go func(s net.Conn) {
-				proxyConn, err := net.Dial("tcp", targetServer)
+				proxyConn, err := net.DialTimeout("tcp", targetServer, dialTimeout)
 				if err != nil {
-					logrus.Errorf(relay.Str_ERR_PROXY_DIAL.Get() + "\n", err)
+					logrus.Errorf(relay.Str_ERR_PROXY_DIAL.Get()+"\n", err)
 					s.Close()
 					return
 				}
-				handleRelay(s, proxyConn, act)
-			}(stream)
+				handleRelay(s, proxyConn)
+			}(tracked)
 		}
 	}
 
-	// business channel closes when the session dies.
 	return nil
 }
 
@@ -266,44 +300,18 @@ func startSocksProxy() (*socks5.Server, error) {
 	return socks, nil
 }
 
-// countingReader / relay keep the shared Activity timestamp fresh so the
-// watchdog and the noise suppression see business traffic.
-type countingReader struct {
-	io.Reader
-	act *relay.Activity
+func handleRelay(src net.Conn, dst net.Conn) {
+	stop := make(chan struct{}, 2)
+
+	go pipe(src, dst, stop)
+	go pipe(dst, src, stop)
+
+	<-stop
 }
 
-func (c countingReader) Read(p []byte) (int, error) {
-	n, err := c.Reader.Read(p)
-	if n > 0 {
-		c.act.Touch()
-	}
-	return n, err
-}
-
-func handleRelay(src net.Conn, dst net.Conn, act *relay.Activity) {
-	stop := make(chan bool, 2)
-
-	go pipe(src, dst, stop, act)
-	go pipe(dst, src, stop, act)
-
-	select {
-	case <-stop:
-		return
-	}
-}
-
-func pipe(src net.Conn, dst net.Conn, stop chan bool, act *relay.Activity) {
-	io.Copy(dst, countingReader{Reader: src, act: act})
+func pipe(src net.Conn, dst net.Conn, stop chan struct{}) {
+	_, _ = io.Copy(dst, src)
 	dst.Close()
 	src.Close()
-	stop <- true
-	return
+	stop <- struct{}{}
 }
-
-
-
-
-
-
-

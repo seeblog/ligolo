@@ -2,10 +2,12 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	relay "github.com/vertexnet/relaykit"
@@ -13,6 +15,8 @@ import (
 	"github.com/hashicorp/yamux"
 	"github.com/sirupsen/logrus"
 )
+
+const handshakeTimeout = 15 * time.Second
 
 func main() {
 	localServer := flag.String("p", "127.0.0.1:1080", relay.Str_SRV_P_HELP.Get())
@@ -23,41 +27,87 @@ func main() {
 
 	flag.Parse()
 
-	relay := NewRelayService(*localServer, *relayServer, *certFile, *keyFile, *certDomain)
-	relay.Start()
+	svc := NewRelayService(*localServer, *relayServer, *certFile, *keyFile, *certDomain)
+	svc.Start()
 }
 
-// RelayService structure contains configuration, the current session and the ConnectionPool
+type managedSession struct {
+	session *yamux.Session
+	act     *relay.Activity
+}
+
+// RelayService coordinates the TLS relay listener and the local proxy listener.
 type RelayService struct {
-	LocalServer    string
-	RelayServer    string
-	CertFile       string
-	KeyFile        string
-	CertDomain     string
-	ConnectionPool chan *yamux.Session
-	Session        *yamux.Session
-	activity       *relay.Activity
+	LocalServer string
+	RelayServer string
+	CertFile    string
+	KeyFile     string
+	CertDomain  string
+
+	mu      sync.RWMutex
+	current *managedSession
 }
 
-// NewRelayService creates a new RelayService struct
+// NewRelayService creates a new RelayService.
 func NewRelayService(localServer string, relayServer string, certFile string, keyFile string, certDomain string) *RelayService {
-	return &RelayService{LocalServer: localServer, RelayServer: relayServer, CertFile: certFile, KeyFile: keyFile, CertDomain: certDomain, ConnectionPool: make(chan *yamux.Session, 100)}
+	return &RelayService{
+		LocalServer: localServer,
+		RelayServer: relayServer,
+		CertFile:    certFile,
+		KeyFile:     keyFile,
+		CertDomain:  certDomain,
+	}
 }
 
-// Start listening for local and relay connections
-func (s RelayService) Start() {
+func (s *RelayService) setActiveSession(sess *yamux.Session, act *relay.Activity) {
+	ms := &managedSession{session: sess, act: act}
 
+	s.mu.Lock()
+	prev := s.current
+	s.current = ms
+	s.mu.Unlock()
+
+	if prev == nil {
+		logrus.Println(relay.Str_SRV_SESSION_ACQ.Get())
+	} else {
+		logrus.WithFields(logrus.Fields{"remoteaddr": sess.RemoteAddr()}).Println(relay.Str_SRV_SESSION_NEW.Get())
+		// Close superseded session so reconnects take effect immediately.
+		prev.session.Close()
+	}
+
+	go func() {
+		<-sess.CloseChan()
+		logrus.WithFields(logrus.Fields{"remoteaddr": sess.RemoteAddr()}).Println(relay.Str_SRV_SESSION_DOWN.Get())
+		s.mu.Lock()
+		if s.current == ms {
+			s.current = nil
+		}
+		s.mu.Unlock()
+	}()
+}
+
+func (s *RelayService) getActiveSession() *managedSession {
+	s.mu.RLock()
+	cur := s.current
+	s.mu.RUnlock()
+	return cur
+}
+
+// Start listening for local and relay connections.
+func (s *RelayService) Start() {
 	logrus.WithFields(logrus.Fields{"socks5server": s.LocalServer, "listen": s.RelayServer}).Println(relay.Str_SRV_STARTED.Get())
 	go s.startRelayHandler()
 	s.startLocalHandler()
 }
 
 // loadCertificate loads a custom keypair when provided, or generates a fresh
-// deployment-specific self-signed certificate (no more globally shared,
-// fingerprintable default certificate).
-func (svc RelayService) loadCertificate() (tls.Certificate, error) {
-	if svc.CertFile != "" && svc.KeyFile != "" {
-		cert, err := tls.LoadX509KeyPair(svc.CertFile, svc.KeyFile)
+// deployment-specific self-signed certificate.
+func (s *RelayService) loadCertificate() (tls.Certificate, error) {
+	if (s.CertFile != "") != (s.KeyFile != "") {
+		return tls.Certificate{}, errors.New("both -cert and -key must be specified together")
+	}
+	if s.CertFile != "" && s.KeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(s.CertFile, s.KeyFile)
 		if err != nil {
 			return tls.Certificate{}, err
 		}
@@ -69,7 +119,7 @@ func (svc RelayService) loadCertificate() (tls.Certificate, error) {
 		return cert, nil
 	}
 
-	cn := svc.CertDomain
+	cn := s.CertDomain
 	if cn == "" {
 		cn = randomCommonName()
 	}
@@ -82,8 +132,6 @@ func (svc RelayService) loadCertificate() (tls.Certificate, error) {
 	return cert, nil
 }
 
-// randomCommonName picks a plausible-looking hostname for the generated
-// certificate instead of a fixed, easily flagged value.
 func randomCommonName() string {
 	names := []string{
 		"cdn-gateway", "update-service", "api-gateway", "metrics-collector",
@@ -93,9 +141,10 @@ func randomCommonName() string {
 	return fmt.Sprintf("%s-%d.%s", names[relay.RandIntn(len(names))], relay.RandIntn(65536), tlds[relay.RandIntn(len(tlds))])
 }
 
-// Listen for relay connections
-func (s RelayService) startRelayHandler() {
-
+// Listen for relay connections. Each accepted connection performs its TLS
+// handshake asynchronously with a bounded deadline so a stalled peer cannot
+// block the accept loop.
+func (s *RelayService) startRelayHandler() {
 	cer, err := s.loadCertificate()
 	if err != nil {
 		logrus.Errorf(relay.Str_ERR_LOAD_CERT.Get(), err)
@@ -103,62 +152,68 @@ func (s RelayService) startRelayHandler() {
 	}
 
 	config := &tls.Config{Certificates: []tls.Certificate{cer}}
-	listener, err := tls.Listen("tcp4", s.RelayServer, config)
+	listener, err := net.Listen("tcp4", s.RelayServer)
 	if err != nil {
-		logrus.Errorf(relay.Str_ERR_BIND.Get() + "\n", err)
+		logrus.Errorf(relay.Str_ERR_BIND.Get()+"\n", err)
 		return
 	}
 	defer listener.Close()
+
 	for {
-		c, err := listener.Accept()
+		rawConn, err := listener.Accept()
 		if err != nil {
-			logrus.Errorf(relay.Str_ERR_ACCEPT.Get() + "\n", err)
+			logrus.Errorf(relay.Str_ERR_ACCEPT.Get()+"\n", err)
 			return
 		}
-
-		session, act, err := handleRelayConnection(c)
-		if err != nil {
-			logrus.Errorf(relay.Str_ERR_SESSION_START.Get() + "\n", err)
-			continue
-		}
-		s.activity = act
-		s.ConnectionPool <- session
+		go s.handleIncomingRelay(rawConn, config)
 	}
-
 }
 
-// Listen for local connections
-func (s RelayService) startLocalHandler() {
+func (s *RelayService) handleIncomingRelay(rawConn net.Conn, config *tls.Config) {
+	tlsConn := tls.Server(rawConn, config)
+	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+	if err := tlsConn.Handshake(); err != nil {
+		tlsConn.Close()
+		logrus.Errorf(relay.Str_ERR_SESSION_START.Get()+"\n", err)
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	// Apply record shaping only after the TLS handshake completes.
+	shaped := relay.NewRecordShaper(tlsConn)
+
+	session, act, err := handleRelayConnection(shaped)
+	if err != nil {
+		shaped.Close()
+		logrus.Errorf(relay.Str_ERR_SESSION_START.Get()+"\n", err)
+		return
+	}
+	s.setActiveSession(session, act)
+}
+
+// Listen for local connections.
+func (s *RelayService) startLocalHandler() {
 	listener, err := net.Listen("tcp4", s.LocalServer)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 	defer listener.Close()
-	s.Session = <-s.ConnectionPool
-	go func() {
-		for {
-			<-s.Session.CloseChan()
-			logrus.WithFields(logrus.Fields{"remoteaddr": s.Session.RemoteAddr()}).Println(relay.Str_SRV_SESSION_DOWN.Get())
-			s.Session = <-s.ConnectionPool
-			logrus.WithFields(logrus.Fields{"remoteaddr": s.Session.RemoteAddr()}).Println(relay.Str_SRV_SESSION_NEW.Get())
-		}
-	}()
-	logrus.Println(relay.Str_SRV_SESSION_ACQ.Get())
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			fmt.Println(err)
 			return
 		}
-
 		go s.handleLocalConnection(conn)
 	}
 }
 
-// Handle new local connections
-func (s RelayService) handleLocalConnection(conn net.Conn) {
-	if s.Session.IsClosed() {
+// Handle new local connections.
+func (s *RelayService) handleLocalConnection(conn net.Conn) {
+	cur := s.getActiveSession()
+	if cur == nil || cur.session.IsClosed() {
 		logrus.Warning(relay.Str_SRV_NO_SESSION.Get())
 		conn.Close()
 		return
@@ -166,22 +221,21 @@ func (s RelayService) handleLocalConnection(conn net.Conn) {
 
 	logrus.Println(relay.Str_SRV_NEW_PROXY.Get())
 
-	stream, err := s.Session.Open()
+	stream, err := relay.OpenBusinessStream(cur.session)
 	if err != nil {
-		logrus.Errorf(relay.Str_ERR_OPEN_SESSION.Get() + "\n", err)
+		logrus.Errorf(relay.Str_ERR_OPEN_SESSION.Get()+"\n", err)
+		conn.Close()
 		return
 	}
 
 	logrus.Println(relay.Str_SRV_YAMUX_OK.Get())
 
-	go pipe(conn, stream, s.activity)
-	go pipe(stream, conn, s.activity)
-
+	tracked := relay.WrapActivityConn(stream, cur.act)
+	go pipe(conn, tracked)
+	go pipe(tracked, conn)
 }
 
 // Handle new client connections.
-// Note: no session.Ping() anymore - the fixed server-first ping/pong
-// template is gone; liveness is handled by the noise pump and watchdog.
 func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, error) {
 	logrus.WithFields(logrus.Fields{"remoteaddr": conn.RemoteAddr().String()}).Info(relay.Str_SRV_NEW_CONN.Get() + "\n")
 
@@ -191,8 +245,8 @@ func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, erro
 		return nil, act, err
 	}
 
-	// Serve incoming streams: drain noise streams, hand business streams
-	// over to the relay via the session's Open() from the local side.
+	// Serve incoming streams: drain noise streams, close any unexpected
+	// peer-initiated business streams.
 	business, err := relay.ServeNoiseStreams(session, act)
 	if err != nil {
 		session.Close()
@@ -200,12 +254,12 @@ func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, erro
 	}
 
 	go func() {
-		for range business {
-			// The server never initiates business streams; anything the
-			// peer opens that is not noise arrives here and is closed.
-			// (Business connections are opened from the local handler side.)
+		for unexpected := range business {
+			unexpected.Close()
 		}
 	}()
+
+	done := session.CloseChan()
 
 	// Server-side noise pump with randomized, traffic-suppressed intervals.
 	noiseStream, err := relay.OpenNoiseStream(session)
@@ -213,42 +267,14 @@ func handleRelayConnection(conn net.Conn) (*yamux.Session, *relay.Activity, erro
 		session.Close()
 		return nil, act, err
 	}
-	go relay.PumpNoise(noiseStream, act)
-	go relay.RunWatchdog(session, act)
-
-	// Give the client's noise stream a moment to be classified before the
-	// session is handed to the pool.
-	time.Sleep(50 * time.Millisecond)
+	go relay.PumpNoise(noiseStream, act, done)
+	go relay.RunWatchdog(session, act, done)
 
 	return session, act, nil
 }
 
-func pipe(src net.Conn, dst net.Conn, act *relay.Activity) {
-	io.Copy(dst, actReader{Reader: src, act: act})
+func pipe(src net.Conn, dst net.Conn) {
+	_, _ = io.Copy(dst, src)
 	dst.Close()
 	src.Close()
-	return
 }
-
-type actReader struct {
-	io.Reader
-	act *relay.Activity
-}
-
-func (a actReader) Read(p []byte) (int, error) {
-	n, err := a.Reader.Read(p)
-	if n > 0 {
-		a.act.Touch()
-	}
-	return n, err
-}
-
-
-
-
-
-
-
-
-
-

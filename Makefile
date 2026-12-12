@@ -4,7 +4,6 @@ SERVER_SOURCE=./cmd/ligolos
 CLIENT_BINARY=ligoloc
 SERVER_BINARY=ligolos
 
-GCFLAGS="all=-trimpath=$GOPATH"
 LDFLAGS="-s -w"
 
 OSARCH = "linux/amd64 windows/amd64"
@@ -19,11 +18,12 @@ gen: ## Regenerate obfuscated string tables (rotates keys)
 
 build: ## Build, strip buildinfo and scrub module metadata (current OS)
 	go run ./_strgen
-	go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -gcflags $(GCFLAGS) -o bin/$(CLIENT_BINARY) $(CLIENT_SOURCE) && \
-	go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -gcflags $(GCFLAGS) -o bin/$(SERVER_BINARY) $(SERVER_SOURCE) && \
+	go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -o bin/$(CLIENT_BINARY) $(CLIENT_SOURCE) && \
+	go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -o bin/$(SERVER_BINARY) $(SERVER_SOURCE) && \
 	go run ./_strip bin/$(CLIENT_BINARY) bin/$(SERVER_BINARY)
 
 build-linux: ## Build linux/amd64 (cross), strip and scrub
+	go run ./_strgen
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -o bin/$(CLIENT_BINARY)_linux_amd64 $(CLIENT_SOURCE) && \
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags $(LDFLAGS) -o bin/$(SERVER_BINARY)_linux_amd64 $(SERVER_SOURCE) && \
 	go run ./_strip bin/$(CLIENT_BINARY)_linux_amd64 bin/$(SERVER_BINARY)_linux_amd64

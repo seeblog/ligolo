@@ -12,20 +12,17 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"slices"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
 
-// noiseStreamMagic identifies the dedicated obfuscation/heartbeat stream.
-// Intentionally random, non-meaningful bytes. Any yamux stream starting
-// with these bytes carries random-length noise and must be drained and
-// discarded by the peer.
-var noiseStreamMagic = []byte{0x9c, 0x37, 0xd1, 0x58, 0x4a, 0xe2, 0x0b, 0x6f}
-
-// Common TLS parameters shared by both peers.
-const (
-	// NoiseMinIdle is the channel idle time required before a noise
+// Common TLS / noise / watchdog parameters shared by both peers.
+// Declared as vars (with production defaults) so tests can override them
+// without changing call sites.
+var (
+	// NoiseMinIdle is the business-traffic idle time required before a noise
 	// (heartbeat) frame is emitted. Business traffic suppresses heartbeats.
 	NoiseMinIdle = 90 * time.Second
 	// NoiseMinInterval / NoiseMaxInterval bound the randomized interval
@@ -35,11 +32,13 @@ const (
 	// MinNoisePayload / MaxNoisePayload bound the random payload length.
 	MinNoisePayload = 64
 	MaxNoisePayload = 4096
-	// WatchdogTimeout is the maximum channel silence before the session is
+	// WatchdogTimeout is the maximum receive silence before the session is
 	// considered dead. Must exceed NoiseMinIdle + NoiseMaxInterval.
 	WatchdogTimeout = 10 * time.Minute
 	// WriteTimeout replaces yamux's per-write timeout (keepalive disabled).
 	WriteTimeout = 10 * time.Minute
+	// WatchdogCheckInterval controls how often RunWatchdog polls RecvIdle.
+	WatchdogCheckInterval = 30 * time.Second
 )
 
 // RandIntn returns a cryptographically secure random int in [0, n).
@@ -47,19 +46,28 @@ func RandIntn(n int) int {
 	if n <= 0 {
 		return 0
 	}
-	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	return int(RandInt64n(int64(n)))
+}
+
+// RandInt64n returns a cryptographically secure random int64 in [0, n).
+func RandInt64n(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	v, err := rand.Int(rand.Reader, big.NewInt(n))
 	if err != nil {
 		return 0
 	}
-	return int(v.Int64())
+	return v.Int64()
 }
 
 // RandDuration returns a cryptographically secure random duration in [min, max).
+// Uses int64 arithmetic so durations > 2.14s do not overflow on 32-bit platforms.
 func RandDuration(min, max time.Duration) time.Duration {
 	if max <= min {
 		return min
 	}
-	return min + time.Duration(RandIntn(int(max-min)))
+	return min + time.Duration(RandInt64n(int64(max-min)))
 }
 
 // RandBytes returns n cryptographically secure random bytes.
@@ -227,6 +235,40 @@ func (p ClientProfile) HostnameForSNI(addr string) string {
 		return p.Decoy()
 	}
 	return host
+}
+
+// NewUClient builds a uTLS client from helloID while ensuring tlsConfig.NextProtos
+// actually takes effect (uTLS presets hardcode ALPN ["h2", "http/1.1"] and
+// overwrite config.NextProtos during ApplyConfig unless applied via HelloCustom).
+func NewUClient(rawConn net.Conn, tlsConfig *utls.Config, helloID utls.ClientHelloID) (*utls.UConn, error) {
+	spec, err := utls.UTLSIdToSpec(helloID)
+	if err != nil {
+		return nil, err
+	}
+	if len(tlsConfig.NextProtos) > 0 {
+		hasH2 := slices.Contains(tlsConfig.NextProtos, "h2")
+		filtered := spec.Extensions[:0]
+		for _, ext := range spec.Extensions {
+			switch e := ext.(type) {
+			case *utls.ALPNExtension:
+				e.AlpnProtocols = append([]string(nil), tlsConfig.NextProtos...)
+				filtered = append(filtered, e)
+			case *utls.ApplicationSettingsExtension:
+				// Chrome presets advertise ALPS for "h2"; drop it when h2 is not offered.
+				if hasH2 {
+					filtered = append(filtered, e)
+				}
+			default:
+				filtered = append(filtered, ext)
+			}
+		}
+		spec.Extensions = filtered
+	}
+	uconn := utls.UClient(rawConn, tlsConfig, utls.HelloCustom)
+	if err := uconn.ApplyPreset(&spec); err != nil {
+		return nil, err
+	}
+	return uconn, nil
 }
 
 

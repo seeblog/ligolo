@@ -1,7 +1,7 @@
 package relaykit
 
 import (
-	"errors"
+	"io"
 	"net"
 	"time"
 )
@@ -44,11 +44,10 @@ func (s recordShaper) Write(b []byte) (int, error) {
 		if err != nil {
 			return total, err
 		}
-		b = b[n:]
+		if w == 0 {
+			return total, io.ErrShortWrite
+		}
+		b = b[w:]
 	}
 	return total, nil
 }
-
-var errShaperClosed = errors.New("record shaper: connection closed")
-
-var _ = errShaperClosed // reserved for future use

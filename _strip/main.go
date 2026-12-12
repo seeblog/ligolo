@@ -1,27 +1,29 @@
-// stripbuildinfo removes build/module metadata from Go binaries:
-//  1. the buildinfo blob ("\xff Go buildinf:" magic, possibly multiple),
-//  2. the module path/dep list text embedded in the pclntab,
-//  3. function-name strings carrying the module import path prefix.
-//
-// Rewriting function names is safe: the pclntab name table is only read
-// during panic tracebacks, never for control flow. File paths in the
-// pclntab are replaced with a neutral name.
+// Package main scrubs Go buildinfo headers and module path strings from
+// compiled Go binaries without altering pclntab offsets or injecting NUL
+// bytes into the middle of symbol/type names.
 //
 // Usage: go run ./_strip <binary> [binary...]
 package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
-	"strings"
 )
 
 var magic = []byte("\xff Go buildinf:")
 
+const (
+	buildInfoHeaderSize = 32
+	flagsOffset         = 15
+	flagsVersionMask    = 0x2
+	flagsVersionInl     = 0x2
+)
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: stripbuildinfo <binary> [binary...]")
+		fmt.Fprintln(os.Stderr, "usage: _strip <binary> [binary...]")
 		os.Exit(1)
 	}
 	for _, path := range os.Args[1:] {
@@ -37,50 +39,19 @@ func strip(path string) error {
 	if err != nil {
 		return err
 	}
-	total := 0
+	total := scrubBuildInfo(data)
 
-	// 1. zero every buildinfo blob
-	for {
-		idx := bytes.Index(data, magic)
-		if idx < 0 {
-			break
-		}
-		start := idx
-		end := start + 32
-		limit := min(len(data), start+64*1024)
-		terminated := false
-		for i := end; i < limit; i++ {
-			if data[i] == 0 && i+1 < limit && data[i+1] == 0 {
-				end = i + 2
-				terminated = true
-				break
-			}
-		}
-		if !terminated {
-			for i := end; i < limit; i++ {
-				if data[i] == 0 {
-					end = i + 1
-					break
-				}
-			}
-		}
-		for i := start; i < end; i++ {
-			data[i] = 0
-		}
-		total += end - start
+	// Strictly equal-length pure-ASCII replacements preserve all offsets and
+	// never insert NUL bytes into the middle of symbol or reflect strings.
+	replacements := [][2]string{
+		{"github.com/vertexnet/relaykit/cmd/ligoloc", "internal/net/transport/module/cmd/client0"},
+		{"github.com/vertexnet/relaykit/cmd/ligolos", "internal/net/transport/module/cmd/server0"},
+		{"github.com/vertexnet/relaykit", "internal/net/transport/module"},
+		{"relaykit", "sys_core"},
 	}
-
-	// 2. neutralize module import-path prefixes everywhere in the file.
-	// We rewrite "github.com/vertexnet/relaykit/cmd/ligoloc/main.go" style
-	// file paths and function name prefixes to short neutral names of the
-	// same length (space padded) so pclntab offsets stay valid.
-	const neutralMod = "sys/net/core"
-	data, n := replacePrefix(data, "github.com/vertexnet/relaykit/cmd/ligoloc", neutralMod+"/bin/cli")
-	total += n
-	data, n = replacePrefix(data, "github.com/vertexnet/relaykit/cmd/ligolos", neutralMod+"/bin/srv")
-	total += n
-	data, n = replacePrefix(data, "relaykit", "syscore")
-	total += n
+	for _, pair := range replacements {
+		total += replaceEqual(data, pair[0], pair[1])
+	}
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -93,38 +64,56 @@ func strip(path string) error {
 	return nil
 }
 
-// replacePrefix rewrites every occurrence of old to new. new must not be
-// longer than old; shorter replacements are padded with '\x00' inside the
-// remainder ONLY when the string is followed by a NUL terminator (function
-// name table entries are NUL separated), otherwise space padded (file path
-// strings inside a length-prefixed region are also NUL terminated in
-// pclntab, so NUL padding is the safe default for both).
-func replacePrefix(data []byte, old, new string) ([]byte, int) {
-	if len(new) > len(old) {
-		panic("replacement longer than original: " + old)
+// scrubBuildInfo parses each Go buildinfo record using the exact Go 1.18+
+// inline uvarint length layout (debug/buildinfo) and zeroes only the record's
+// own bytes so adjacent read-only data is never touched.
+func scrubBuildInfo(data []byte) int {
+	total := 0
+	for {
+		idx := bytes.Index(data, magic)
+		if idx < 0 {
+			break
+		}
+		end := idx + buildInfoHeaderSize
+		if end > len(data) {
+			end = len(data)
+		} else if data[idx+flagsOffset]&flagsVersionMask == flagsVersionInl {
+			pos := end
+			// Inline layout: uvarint-prefixed Go version string, then modinfo string.
+			for i := 0; i < 2; i++ {
+				strLen, n := binary.Uvarint(data[pos:])
+				if n <= 0 || strLen > uint64(len(data)-pos-n) {
+					break
+				}
+				pos += n + int(strLen)
+			}
+			end = pos
+		}
+		clear(data[idx:end])
+		total += end - idx
 	}
-	count := 0
+	return total
+}
+
+// replaceEqual replaces every occurrence of old with an equal-length ASCII
+// string new in place.
+func replaceEqual(data []byte, old, new string) int {
+	if len(old) != len(new) {
+		panic(fmt.Sprintf("replacement length mismatch: %q (%d) vs %q (%d)", old, len(old), new, len(new)))
+	}
 	ob := []byte(old)
 	nb := []byte(new)
+	count := 0
+	offset := 0
 	for {
-		i := bytes.Index(data, ob)
+		i := bytes.Index(data[offset:], ob)
 		if i < 0 {
 			break
 		}
-		copy(data[i:i+len(nb)], nb)
-		for j := i + len(nb); j < i+len(ob); j++ {
-			data[j] = 0 // NUL terminate / pad
-		}
+		pos := offset + i
+		copy(data[pos:pos+len(nb)], nb)
+		offset = pos + len(nb)
 		count++
 	}
-	_ = strings.TrimSpace("")
-	return data, count * len(ob)
+	return count * len(ob)
 }
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
