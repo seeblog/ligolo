@@ -28,14 +28,20 @@ const (
 //     keep the peer's watchdog alive during one-way inbound transfers).
 //   - lastBiz:  last time business traffic moved in either direction (suppresses
 //     noise frames while real traffic is flowing).
+// monotonicEpoch anchors Activity timestamps to Go's monotonic clock so NTP
+// wall-clock adjustments cannot spuriously trip or stall the watchdog.
+var monotonicEpoch = time.Now()
+
+func nowMono() int64 { return int64(time.Since(monotonicEpoch)) }
+
 type Activity struct {
-	lastRecv int64 // unix nanos
-	lastSend int64 // unix nanos
-	lastBiz  int64 // unix nanos
+	lastRecv int64 // monotonic nanos since monotonicEpoch
+	lastSend int64 // monotonic nanos since monotonicEpoch
+	lastBiz  int64 // monotonic nanos since monotonicEpoch
 }
 
 func NewActivity() *Activity {
-	now := time.Now().UnixNano()
+	now := nowMono()
 	return &Activity{
 		lastRecv: now,
 		lastSend: now,
@@ -43,20 +49,20 @@ func NewActivity() *Activity {
 	}
 }
 
-func (a *Activity) TouchRecv() { atomic.StoreInt64(&a.lastRecv, time.Now().UnixNano()) }
-func (a *Activity) TouchSend() { atomic.StoreInt64(&a.lastSend, time.Now().UnixNano()) }
-func (a *Activity) TouchBiz()  { atomic.StoreInt64(&a.lastBiz, time.Now().UnixNano()) }
+func (a *Activity) TouchRecv() { atomic.StoreInt64(&a.lastRecv, nowMono()) }
+func (a *Activity) TouchSend() { atomic.StoreInt64(&a.lastSend, nowMono()) }
+func (a *Activity) TouchBiz()  { atomic.StoreInt64(&a.lastBiz, nowMono()) }
 
 func (a *Activity) RecvIdle() time.Duration {
-	return time.Duration(time.Now().UnixNano() - atomic.LoadInt64(&a.lastRecv))
+	return time.Duration(nowMono() - atomic.LoadInt64(&a.lastRecv))
 }
 
 func (a *Activity) SendIdle() time.Duration {
-	return time.Duration(time.Now().UnixNano() - atomic.LoadInt64(&a.lastSend))
+	return time.Duration(nowMono() - atomic.LoadInt64(&a.lastSend))
 }
 
 func (a *Activity) BizIdle() time.Duration {
-	return time.Duration(time.Now().UnixNano() - atomic.LoadInt64(&a.lastBiz))
+	return time.Duration(nowMono() - atomic.LoadInt64(&a.lastBiz))
 }
 
 // WrapActivityConn wraps a yamux business stream so both Read and Write keep

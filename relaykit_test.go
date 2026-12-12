@@ -470,3 +470,26 @@ func TestRecordShaperShortWriteAndChunking(t *testing.T) {
 		t.Fatalf("expected io.ErrShortWrite, got %v", err)
 	}
 }
+
+func TestNewUClientNilConfigDoesNotPanic(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	// Must return a normal error (missing ServerName/InsecureSkipVerify) rather than panicking.
+	if _, err := NewUClient(c1, nil, utls.HelloChrome_120); err == nil {
+		t.Fatal("expected error when nil tlsConfig lacks ServerName and InsecureSkipVerify")
+	}
+}
+
+func TestActivityMonotonicNonNegative(t *testing.T) {
+	act := NewActivity()
+	time.Sleep(15 * time.Millisecond)
+	if act.RecvIdle() < 10*time.Millisecond || act.SendIdle() < 10*time.Millisecond || act.BizIdle() < 10*time.Millisecond {
+		t.Fatalf("expected monotonic idle >= 10ms, got recv=%v send=%v biz=%v", act.RecvIdle(), act.SendIdle(), act.BizIdle())
+	}
+	act.TouchRecv()
+	if act.RecvIdle() >= 10*time.Millisecond {
+		t.Fatalf("expected RecvIdle reset after TouchRecv, got %v", act.RecvIdle())
+	}
+}

@@ -241,6 +241,9 @@ func (p ClientProfile) HostnameForSNI(addr string) string {
 // actually takes effect (uTLS presets hardcode ALPN ["h2", "http/1.1"] and
 // overwrite config.NextProtos during ApplyConfig unless applied via HelloCustom).
 func NewUClient(rawConn net.Conn, tlsConfig *utls.Config, helloID utls.ClientHelloID) (*utls.UConn, error) {
+	if tlsConfig == nil {
+		tlsConfig = &utls.Config{}
+	}
 	spec, err := utls.UTLSIdToSpec(helloID)
 	if err != nil {
 		return nil, err

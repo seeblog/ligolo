@@ -16,7 +16,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-const handshakeTimeout = 15 * time.Second
+const (
+	handshakeTimeout     = 15 * time.Second
+	maxPendingHandshakes = 64
+)
 
 func main() {
 	localServer := flag.String("p", "127.0.0.1:1080", relay.Str_SRV_P_HELP.Get())
@@ -62,9 +65,17 @@ func NewRelayService(localServer string, relayServer string, certFile string, ke
 }
 
 func (s *RelayService) setActiveSession(sess *yamux.Session, act *relay.Activity) {
+	if sess.IsClosed() {
+		return
+	}
 	ms := &managedSession{session: sess, act: act}
 
 	s.mu.Lock()
+	// Re-check under lock in case the session closed just before acquiring it.
+	if sess.IsClosed() {
+		s.mu.Unlock()
+		return
+	}
 	prev := s.current
 	s.current = ms
 	s.mu.Unlock()
@@ -168,10 +179,11 @@ func randomCommonName() string {
 }
 
 // serveRelay accepts incoming relay connections. Each connection performs its
-// TLS handshake asynchronously with a bounded deadline so a stalled peer
-// cannot block the accept loop.
+// TLS handshake asynchronously with a bounded deadline and bounded pending
+// concurrency so stalled peers or connection floods cannot exhaust resources.
 func (s *RelayService) serveRelay(listener net.Listener, config *tls.Config) {
 	defer listener.Close()
+	sem := make(chan struct{}, maxPendingHandshakes)
 
 	for {
 		rawConn, err := listener.Accept()
@@ -179,7 +191,15 @@ func (s *RelayService) serveRelay(listener net.Listener, config *tls.Config) {
 			logrus.Errorf(relay.Str_ERR_ACCEPT.Get()+"\n", err)
 			return
 		}
-		go s.handleIncomingRelay(rawConn, config)
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				s.handleIncomingRelay(c, config)
+			}(rawConn)
+		default:
+			rawConn.Close()
+		}
 	}
 }
 

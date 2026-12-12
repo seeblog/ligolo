@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -291,7 +292,12 @@ func StartSession(relayServer string, targetServer string, proxyStr string, fing
 }
 
 func startSocksProxy() (*socks5.Server, error) {
-	conf := &socks5.Config{}
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	conf := &socks5.Config{
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		},
+	}
 	socks, err := socks5.New(conf)
 	if err != nil {
 		logrus.Error(relay.Str_ERR_SOCKS_START.Get())

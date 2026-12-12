@@ -393,3 +393,35 @@ func TestHTTPSProbeDoesNotEvictActiveSessionAndServerStaysSilentFirst(t *testing
 	}
 	socks5Echo(t, localLn.Addr().String(), targetAddr, []byte("still-alive-after-probes"))
 }
+
+func TestSetActiveSessionIgnoresAlreadyClosedSession(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	liveSess, err := yamux.Server(c1, relay.YamuxConfig())
+	if err != nil {
+		t.Fatalf("yamux.Server live: %v", err)
+	}
+	defer liveSess.Close()
+
+	c3, c4 := net.Pipe()
+	deadSess, err := yamux.Server(c3, relay.YamuxConfig())
+	if err != nil {
+		t.Fatalf("yamux.Server dead: %v", err)
+	}
+	deadSess.Close()
+	c3.Close()
+	c4.Close()
+
+	svc := NewRelayService("", "", "", "", "")
+	svc.setActiveSession(liveSess, relay.NewActivity())
+	svc.setActiveSession(deadSess, relay.NewActivity())
+
+	cur := svc.getActiveSession()
+	if cur == nil || cur.session != liveSess {
+		t.Fatal("already-closed session unexpectedly replaced live active session")
+	}
+	if liveSess.IsClosed() {
+		t.Fatal("live session was unexpectedly closed")
+	}
+}
